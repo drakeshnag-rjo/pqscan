@@ -24,7 +24,7 @@ from pqscan.tls_scan import parse_target, scan_host
 HERE = Path(__file__).parent
 
 
-def make_cert(key, days=90, cn="test.local", sign_hash=hashes.SHA256()):
+def make_cert(key, days=90, cn="test.local", sign_hash=None):
     name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, cn)])
     now = dt.datetime.now(dt.timezone.utc)
     return (
@@ -36,7 +36,7 @@ def make_cert(key, days=90, cn="test.local", sign_hash=hashes.SHA256()):
         .not_valid_before(now - dt.timedelta(days=1))
         .not_valid_after(now + dt.timedelta(days=days))
         .add_extension(x509.SubjectAlternativeName([x509.DNSName(cn)]), critical=False)
-        .sign(key, sign_hash)
+        .sign(key, sign_hash or hashes.SHA256())
     )
 
 
