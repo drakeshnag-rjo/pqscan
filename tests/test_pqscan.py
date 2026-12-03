@@ -16,10 +16,16 @@ from cryptography.x509.oid import NameOID
 
 from pqscan import probe
 from pqscan.cbom import build_cbom
-from pqscan.certs import scan_cert_files
+from pqscan.certs import describe_cert, scan_cert_files
+from pqscan.cli import main
 from pqscan.code_scan import scan_code
-from pqscan.score import score, tls_findings
+from pqscan.score import is_inconclusive, score, tls_findings
 from pqscan.tls_scan import parse_target, scan_host
+
+try:
+    from cryptography.hazmat.primitives.asymmetric import mldsa
+except ImportError:  # older cryptography
+    mldsa = None
 
 HERE = Path(__file__).parent
 
@@ -200,11 +206,12 @@ def test_scan_python_server(python_server):
     r = scan_host("127.0.0.1", port, timeout=3)
     assert r["reachable"] and r["negotiated"]["version"] == "TLSv1.3"
     # OpenSSL >= 3.5 offers X25519MLKEM768 by default; restricting groups must switch it off
-    assert r["pq_kex_supported"] is (mode == "default")
+    expect_pq = mode == "default" and ssl.OPENSSL_VERSION_INFO >= (3, 5)
+    assert r["pq_kex_supported"] is expect_pq
     assert r["certificate"]["public_key"]["label"] == "RSA-2048"
     assert {k["group"]: k["status"] for k in r["kex"]}["secp256r1"] == "supported"
     ids = {f["id"] for f in tls_findings(r)}
-    assert ("PQ-KEX-MISSING" in ids) is (mode == "classical")
+    assert ("PQ-KEX-MISSING" in ids) is not expect_pq
 
 
 @pytest.mark.skipif(shutil.which("go") is None, reason="go toolchain not installed")
@@ -225,3 +232,161 @@ def test_scan_go_server(tmp_path, classical, expect_pq):
         assert cbom["bomFormat"] == "CycloneDX" and cbom["components"]
     finally:
         proc.terminate()
+
+
+# ---- regressions ------------------------------------------------------------
+
+
+def serve_tls(tmp_path, key, cert, configure=None):
+    """Start a throwaway TLS server thread and return (port, listening socket)."""
+    (tmp_path / "c.pem").write_bytes(cert.public_bytes(serialization.Encoding.PEM))
+    (tmp_path / "k.pem").write_bytes(
+        key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption())
+    )
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    if configure:
+        configure(ctx)
+    ctx.load_cert_chain(tmp_path / "c.pem", tmp_path / "k.pem")
+    srv = socket.create_server(("127.0.0.1", 0), backlog=64)
+
+    def loop():
+        while True:
+            try:
+                conn, _ = srv.accept()
+            except OSError:
+                return
+            conn.settimeout(2)
+            try:
+                with ctx.wrap_socket(conn, server_side=True):
+                    pass
+            except OSError:
+                pass
+
+    threading.Thread(target=loop, daemon=True).start()
+    return srv.getsockname()[1], srv
+
+
+def only_tls10(ctx):
+    ctx.set_ciphers("ALL:@SECLEVEL=0")
+    ctx.minimum_version = ctx.maximum_version = ssl.TLSVersion.TLSv1
+
+
+def test_tls10_only_server_is_scanned_and_fails_gate(tmp_path):
+    key = rsa.generate_private_key(65537, 2048)
+    port, srv = serve_tls(tmp_path, key, make_cert(key, cn="localhost"), only_tls10)
+    try:
+        r = scan_host("127.0.0.1", port, timeout=3)
+        assert r["reachable"] and "TLSv1.0" in r["legacy_protocols"] and r["tls13"] is False
+        assert {"TLS-LEGACY", "TLS13-MISSING"} <= {f["id"] for f in tls_findings(r)}
+        assert main(["tls", f"127.0.0.1:{port}", "--fail-under", "70", "--timeout", "3"]) == 2
+    finally:
+        srv.close()
+
+
+@pytest.mark.skipif(
+    mldsa is None or ssl.OPENSSL_VERSION_INFO < (3, 5), reason="needs ML-DSA in cryptography and OpenSSL 3.5+"
+)
+def test_mldsa_certificate_server(tmp_path):
+    key = mldsa.MLDSA65PrivateKey.generate()
+    now = dt.datetime.now(dt.timezone.utc)
+    name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "localhost")])
+    cert = (
+        x509.CertificateBuilder()
+        .subject_name(name)
+        .issuer_name(name)
+        .public_key(key.public_key())
+        .serial_number(7)
+        .not_valid_before(now - dt.timedelta(days=1))
+        .not_valid_after(now + dt.timedelta(days=90))
+        .sign(key, None)
+    )
+    info = describe_cert(cert)
+    assert info["public_key"]["label"] == "ML-DSA-65" and info["quantum_status"] == "pq-safe"
+    port, srv = serve_tls(tmp_path, key, cert)
+    try:
+        r = scan_host("127.0.0.1", port, timeout=3)
+        assert "X25519MLKEM768" in r["pq_kex_groups"]
+    finally:
+        srv.close()
+
+
+def test_gate_fails_on_unreachable_and_bad_targets(capsys):
+    closed = f"127.0.0.1:{free_port()}"
+    args = ["tls", closed, "host:abc", "a..com", "127.0.0.1:99999", "--timeout", "1"]
+    assert main(args) == 0
+    assert "4 target(s), 0 reachable" in capsys.readouterr().out
+    assert main(args + ["--fail-under", "70"]) == 3
+    assert main(args + ["--fail-under", "70", "--allow-inconclusive"]) == 0
+
+
+@pytest.mark.parametrize("cmd", ["certs", "code"])
+def test_missing_path_is_an_error(tmp_path, cmd, capsys):
+    assert main([cmd, str(tmp_path / "nope")]) == 1
+    assert "path not found" in capsys.readouterr().err
+
+
+def test_failed_pq_probes_are_inconclusive():
+    r = {
+        "reachable": True,
+        "tls13": None,
+        "legacy_protocols": [],
+        "kex": [{"group": g.name, "kind": g.kind, "status": "error"} for g in probe.PROBE_GROUPS],
+        "pq_kex_supported": False,
+        "pq_kex_groups": [],
+        "negotiated": {"version": "TLSv1.3", "cipher": "x", "cipher_bits": 256},
+        "certificate": None,
+        "error": None,
+    }
+    findings = tls_findings(r)
+    assert [f["id"] for f in findings] == ["PQ-KEX-INCONCLUSIVE"] and is_inconclusive(findings)
+
+
+@pytest.mark.parametrize("alert,status", [(40, "unsupported"), (80, "error"), (112, "error")])
+def test_alert_classification(alert, status):
+    assert probe.parse_server_response(bytes([0x15, 3, 3, 0, 2, 2, alert]), 0x11EC).status == status
+
+
+def test_cbom_signature_level_follows_signature(tmp_path):
+    cert = describe_cert(make_cert(ec.generate_private_key(ec.SECP256R1())))
+    cert.update(signature_algorithm="ML-DSA-65", signature_quantum_status="pq-safe", file="x")
+    comps = {c["name"]: c["cryptoProperties"]["algorithmProperties"] for c in build_cbom([], [cert])["components"][:2]}
+    assert "nistQuantumSecurityLevel" not in comps["ML-DSA-65"]
+    assert comps["ECDSA-secp256r1"]["nistQuantumSecurityLevel"] == 0
+
+
+def test_code_scan_under_skipped_parent_name(tmp_path):
+    root = tmp_path / "build" / "repo"
+    (root / "vendor").mkdir(parents=True)
+    (root / "a.sh").write_text("openssl genrsa 2048\n")
+    (root / "vendor" / "b.sh").write_text("openssl genrsa 2048\n")
+    assert [Path(f["file"]).name for f in scan_code(root)] == ["a.sh"]
+
+
+@pytest.mark.parametrize(
+    "line,legacy",
+    [
+        ("ssl_protocols TLSv1.2 TLSv1.3;", False),
+        ("ssl_protocols TLSv1 TLSv1.2;", True),
+        ("ssl_protocols TLSv1;", True),
+        ("SSLProtocol TLSv1.1", True),
+        ("ssl.PROTOCOL_TLSv1_1", True),
+        ("ssl.PROTOCOL_TLSv1_2", False),
+    ],
+)
+def test_legacy_protocol_rule(tmp_path, line, legacy):
+    (tmp_path / "n.conf").write_text(line + "\n")
+    assert ("TLS-OLD-PROTO" in {f["id"] for f in scan_code(tmp_path)}) is legacy
+
+
+def test_utf8_survives_scan_and_report(tmp_path):
+    (tmp_path / "u.py").write_text('x = "md5 → 日"\n', encoding="utf-8")
+    out = tmp_path / "r.txt"
+    assert main(["code", str(tmp_path / "u.py"), "-o", str(out)]) == 0
+    assert "→ 日" in out.read_text(encoding="utf-8")
+
+
+def test_certs_table_lists_unparsed_files(tmp_path, capsys):
+    (tmp_path / "bad.pem").write_text("junk")
+    assert main(["certs", str(tmp_path)]) == 0
+    out = capsys.readouterr().out
+    assert "bad.pem" in out and "1 file(s) not parsed" in out

@@ -103,7 +103,18 @@ def tls_findings(
                 "Disable TLS 1.0/1.1; require TLS 1.2+ (prefer 1.3 only).",
             )
         )
-    if not r["pq_kex_supported"]:
+    unanswered = [k["group"] for k in r["kex"] if k["status"] == "error" and k["kind"] in {"hybrid-pq", "pq"}]
+    if not r["pq_kex_supported"] and unanswered:
+        out.append(
+            _finding(
+                "PQ-KEX-INCONCLUSIVE",
+                "info",
+                "Post-quantum key exchange could not be determined",
+                f"Inconclusive probes: {', '.join(unanswered)}.",
+                "Re-run with a longer --timeout; check for middleboxes that drop unknown groups.",
+            )
+        )
+    elif not r["pq_kex_supported"]:
         legacy_only = kex.get("X25519Kyber768Draft00") == "supported"
         sev = "medium" if legacy_only else "high"
         if at_risk:
@@ -152,6 +163,16 @@ def tls_findings(
                 "Prefer AES-256 for long-lived or high-assurance data.",
             )
         )
+    if not r.get("certificate") and (r["negotiated"] is None or r.get("error")):
+        out.append(
+            _finding(
+                "CERT-NOT-INSPECTED",
+                "info",
+                "Certificate not inspected",
+                r.get("error") or "No full handshake was possible with the local OpenSSL.",
+                "Scan from a host with a newer OpenSSL, or check the certificate file with `pqscan certs`.",
+            )
+        )
     if r.get("certificate"):
         out.extend(cert_findings(r["certificate"], profile))
     return out
@@ -161,6 +182,11 @@ def score(findings: list[dict]) -> tuple[int, str]:
     value = max(0, 100 - sum(WEIGHTS[f["severity"]] for f in findings))
     grade = "A" if value >= 90 else "B" if value >= 75 else "C" if value >= 60 else "D" if value >= 40 else "F"
     return value, grade
+
+
+def is_inconclusive(findings: list[dict]) -> bool:
+    """True when part of the endpoint could not be assessed, so a score would overstate it."""
+    return any(f["id"] in {"UNREACHABLE", "PQ-KEX-INCONCLUSIVE", "CERT-NOT-INSPECTED"} for f in findings)
 
 
 def worst(findings: list[dict]) -> str:

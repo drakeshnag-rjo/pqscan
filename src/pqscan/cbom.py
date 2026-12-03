@@ -38,7 +38,8 @@ def _cert_components(cert: dict, ref_prefix: str, comps: dict) -> str:
     sig_ref = f"algo:{cert['signature_algorithm']}"
     level = 0 if cert["quantum_status"] == "vulnerable" else None
     comps.setdefault(pk_ref, _algo(pk_ref, pk["label"], "signature", pk["label"], level))
-    comps.setdefault(sig_ref, _algo(sig_ref, str(cert["signature_algorithm"]), "signature", None, level))
+    sig_level = 0 if cert["signature_quantum_status"] == "vulnerable" else None
+    comps.setdefault(sig_ref, _algo(sig_ref, str(cert["signature_algorithm"]), "signature", None, sig_level))
     ref = f"cert:{ref_prefix}:{cert['serial']}"
     comps[ref] = {
         "type": "cryptographic-asset",
@@ -73,18 +74,17 @@ def build_cbom(tls_results: list[dict], cert_results: list[dict]) -> dict:
             ref = f"algo:{k['group']}"
             comps.setdefault(ref, _algo(ref, label, prim, k["group"], level))
             refs.append(ref)
-        cipher = r["negotiated"]["cipher"]
+        proto: dict = {"type": "tls"}
+        if r["negotiated"]:  # absent when only the raw probes could talk to the server
+            proto["version"] = r["negotiated"]["version"].replace("TLSv", "")
+            proto["cipherSuites"] = [{"name": r["negotiated"]["cipher"]}]
         comps[f"proto:{r['target']}"] = {
             "type": "cryptographic-asset",
             "bom-ref": f"proto:{r['target']}",
             "name": f"TLS endpoint {r['target']}",
             "cryptoProperties": {
                 "assetType": "protocol",
-                "protocolProperties": {
-                    "type": "tls",
-                    "version": r["negotiated"]["version"].replace("TLSv", ""),
-                    "cipherSuites": [{"name": cipher}],
-                },
+                "protocolProperties": proto,
             },
             "properties": [
                 {"name": "pqscan:pq-kex-supported", "value": str(r["pq_kex_supported"]).lower()},

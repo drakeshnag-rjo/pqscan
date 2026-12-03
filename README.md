@@ -10,14 +10,25 @@ Open-source post-quantum readiness scanner. Finds where you use quantum-vulnerab
 ## Install and run
 
 ```bash
-pip install -e .            # needs Python 3.10+ and `cryptography`
+pip install -e .            # needs Python 3.10+ and `cryptography` 43+
 pqscan tls example.com cloudflare.com:443 -v
 pqscan tls -f hosts.txt --format md -o report.md
 pqscan tls api.internal:8443 --profile internal --data-lifetime-years 15
-pqscan tls -f hosts.txt --fail-under 70      # CI gate: exit code 2 on failure
+pqscan tls -f hosts.txt --fail-under 70      # CI gate, see exit codes below
 pqscan certs /etc/ssl/internal --format cbom -o certs.cbom.json
 pqscan code ./my-repo
 ```
+
+### Exit codes
+
+| Code | Meaning |
+|---|---|
+| 0 | Success |
+| 1 | Input or output error, such as a missing path |
+| 2 | Invalid command line, or with `--fail-under`: a score is below the threshold |
+| 3 | With `--fail-under`: a target was invalid, unreachable or only partly assessed (`--allow-inconclusive` turns this off) |
+
+Targets that cannot be fully assessed get grade `?` and no score.
 
 ## How the PQ probe works
 
@@ -42,7 +53,7 @@ Integration tests start a local TLS server (Python/OpenSSL, and a Go 1.24 server
 - Only the leaf certificate is analysed for live endpoints; chain analysis is on the roadmap.
 - STARTTLS (SMTP/IMAP), SSH, and IPsec/VPN scanning are not implemented yet.
 - `pqscan code` is regex-based and produces false positives.
-- Servers that drop the connection on unknown groups show as `error` (inconclusive) and are reported as such.
+- Servers that drop the connection or send an unrelated alert on unknown groups show as `error`; the post-quantum result is then reported as inconclusive.
 
 ## Roadmap
 

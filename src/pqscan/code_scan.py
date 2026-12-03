@@ -75,7 +75,7 @@ RULES = [
     (
         "TLS-OLD-PROTO",
         "high",
-        r"TLSv1(\.0|\.1)\b|SSLv3|ssl_protocols[^;\n]*TLSv1\b|PROTOCOL_TLSv1\b",
+        r"TLSv1(\.0|\.1)\b|SSLv3|ssl_protocols[^;\n]*TLSv1(?![.\w])|PROTOCOL_TLSv1(_1)?\b",
         "Legacy TLS/SSL protocol",
         "Require TLS 1.2+, prefer 1.3.",
     ),
@@ -106,15 +106,18 @@ COMPILED = [(i, s, re.compile(p, re.IGNORECASE), d, f) for i, s, p, d, f in RULE
 
 def scan_code(root: str | Path, max_findings: int = 2000) -> list[dict]:
     root = Path(root)
+    if not root.exists():
+        raise FileNotFoundError(f"path not found: {root}")
     files = [root] if root.is_file() else root.rglob("*")
     out: list[dict] = []
     for path in files:
-        if not path.is_file() or any(part in SKIP_DIRS for part in path.parts):
+        # Only directories inside the scan root count: the root may itself live under e.g. "build".
+        if not path.is_file() or any(part in SKIP_DIRS for part in path.relative_to(root).parts[:-1]):
             continue
         if path.suffix.lower() not in TEXT_EXT or path.stat().st_size > 1_000_000:
             continue
         try:
-            lines = path.read_text(errors="ignore").splitlines()
+            lines = path.read_text(encoding="utf-8", errors="ignore").splitlines()
         except OSError:
             continue
         for n, line in enumerate(lines, 1):

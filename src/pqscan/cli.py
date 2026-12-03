@@ -11,14 +11,14 @@ from . import __version__
 from .cbom import build_cbom
 from .certs import scan_cert_files
 from .code_scan import scan_code
-from .score import SEVERITY_ORDER, cert_findings, score, tls_findings, worst
+from .score import SEVERITY_ORDER, cert_findings, is_inconclusive, score, tls_findings, worst
 from .tls_scan import scan_targets
 
 
 def _targets(args) -> list[str]:
     out = list(args.targets)
     if args.file:
-        for line in Path(args.file).read_text().splitlines():
+        for line in Path(args.file).read_text(encoding="utf-8-sig").splitlines():
             line = line.split("#")[0].strip()
             if line:
                 out.append(line)
@@ -30,8 +30,21 @@ def _analyze_tls(results: list[dict], args) -> list[dict]:
     for r in results:
         f = tls_findings(r, args.profile, args.data_lifetime_years, args.crqc_years, args.migration_years)
         value, grade = score(f)
-        rows.append({**r, "findings": f, "score": value, "grade": grade})
+        inconclusive = is_inconclusive(f)
+        if inconclusive:
+            value, grade = None, "?"
+        rows.append({**r, "findings": f, "score": value, "grade": grade, "inconclusive": inconclusive})
     return rows
+
+
+def _gate(rows: list[dict], threshold: int, allow_inconclusive: bool) -> int:
+    """Exit code for --fail-under: 2 = score too low, 3 = something could not be assessed."""
+    # For inconclusive rows the findings we do have give an upper bound on the score.
+    if any(r["reachable"] and score(r["findings"])[0] < threshold for r in rows):
+        return 2
+    if not allow_inconclusive and any(r["inconclusive"] for r in rows):
+        return 3
+    return 0
 
 
 def _table(rows: list[dict], verbose: bool) -> str:
@@ -47,8 +60,11 @@ def _table(rows: list[dict], verbose: bool) -> str:
             else "-"
         )
         pq = ", ".join(r["pq_kex_groups"]) or "none"
-        tls = (r["negotiated"]["version"] or "").replace("TLSv", "")
-        lines.append(f"{r['target']:<34}{r['grade']:<7}{r['score']:<7}{tls:<9}{pq:<24}{cert_s}")
+        if not r["pq_kex_groups"] and any(f["id"] == "PQ-KEX-INCONCLUSIVE" for f in r["findings"]):
+            pq = "unknown"
+        tls = ((r["negotiated"] or {}).get("version") or "?").replace("TLSv", "")
+        value = "-" if r["score"] is None else r["score"]
+        lines.append(f"{r['target']:<34}{r['grade']:<7}{value:<7}{tls:<9}{pq:<24}{cert_s}")
         if verbose:
             for f in sorted(r["findings"], key=lambda x: SEVERITY_ORDER.index(x["severity"])):
                 lines.append(f"    [{f['severity'].upper()}] {f['title']}: {f['detail']}")
@@ -73,8 +89,9 @@ def _markdown(rows: list[dict]) -> str:
             continue
         c = r.get("certificate")
         out.append(
-            f"| {r['target']} | {r['grade']} | {r['score']} | {r['negotiated']['version']} | "
-            f"{', '.join(r['pq_kex_groups']) or 'none'} | "
+            f"| {r['target']} | {r['grade']} | {'-' if r['score'] is None else r['score']} | "
+            f"{(r['negotiated'] or {}).get('version') or '?'} | "
+            f"{', '.join(r['pq_kex_groups']) or ('unknown' if r['inconclusive'] else 'none')} | "
             f"{c['public_key']['label'] + ' / ' + c['signature_algorithm'] if c else '-'} |"
         )
     out += ["", "## Findings", ""]
@@ -89,7 +106,7 @@ def _markdown(rows: list[dict]) -> str:
 
 def _emit(text: str, out: str | None) -> None:
     if out:
-        Path(out).write_text(text + "\n")
+        Path(out).write_text(text + "\n", encoding="utf-8")
         print(f"wrote {out}", file=sys.stderr)
     else:
         print(text)
@@ -124,7 +141,13 @@ def main(argv: list[str] | None = None) -> int:
     t.add_argument("-o", "--out")
     t.add_argument("-v", "--verbose", action="store_true")
     t.add_argument("--timeout", type=float, default=5.0)
-    t.add_argument("--fail-under", type=int, default=None, help="exit 2 if any score is below this (CI gate)")
+    t.add_argument(
+        "--fail-under",
+        type=int,
+        default=None,
+        help="CI gate: exit 2 if any score is below this, 3 if any target could not be fully assessed",
+    )
+    t.add_argument("--allow-inconclusive", action="store_true", help="with --fail-under: do not exit 3")
     _tls_options(t)
 
     c = sub.add_parser("certs", help="scan certificate files (PEM/DER) in a path")
@@ -139,7 +162,17 @@ def main(argv: list[str] | None = None) -> int:
     s.add_argument("-o", "--out")
 
     args = ap.parse_args(argv)
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):  # legacy Windows code pages cannot print every character
+            stream.reconfigure(errors="replace")
+    try:
+        return _run(ap, args)
+    except OSError as exc:  # missing input path, unwritable output file
+        print(f"pqscan: error: {exc}", file=sys.stderr)
+        return 1
 
+
+def _run(ap: argparse.ArgumentParser, args: argparse.Namespace) -> int:
     if args.cmd == "tls":
         targets = _targets(args)
         if not targets:
@@ -153,8 +186,8 @@ def main(argv: list[str] | None = None) -> int:
             _emit(_markdown(rows), args.out)
         else:
             _emit(_table(rows, args.verbose), args.out)
-        if args.fail_under is not None and any(r["reachable"] and r["score"] < args.fail_under for r in rows):
-            return 2
+        if args.fail_under is not None:
+            return _gate(rows, args.fail_under, args.allow_inconclusive)
         return 0
 
     if args.cmd == "certs":
@@ -174,7 +207,11 @@ def main(argv: list[str] | None = None) -> int:
                     f"{str(x['signature_algorithm']):<26}{x['quantum_status']:<12}{x['days_until_expiry']}d"
                 )
             vuln = sum(1 for x in good if x["quantum_status"] == "vulnerable")
-            lines.append(f"\n{len(good)} certificate(s), {vuln} quantum-vulnerable.")
+            bad = [x for x in certs if "error" in x]
+            if bad:
+                lines.append("\nCould not parse:")
+                lines += [f"  {x['file']}: {x['error'][:100]}" for x in bad]
+            lines.append(f"\n{len(good)} certificate(s), {vuln} quantum-vulnerable, {len(bad)} file(s) not parsed.")
             _emit("\n".join(lines), args.out)
         return 0
 

@@ -9,7 +9,7 @@ description = "Open-source post-quantum readiness scanner: TLS key-exchange prob
 readme = "README.md"
 requires-python = ">=3.10"
 license = { text = "Apache-2.0" }
-dependencies = ["cryptography>=42"]
+dependencies = ["cryptography>=43"]
 
 [project.optional-dependencies]
 dev = ["pytest"]

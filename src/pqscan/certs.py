@@ -26,12 +26,15 @@ def pq_name_for_oid(oid: str) -> str | None:
 
 def _public_key_info(cert: x509.Certificate) -> tuple[str, int | None, str]:
     """Return (algorithm, size_bits, label)."""
+    # Check the OID first: newer cryptography loads ML-DSA keys, older versions cannot.
+    pq_name = pq_name_for_oid(cert.public_key_algorithm_oid.dotted_string)
+    if pq_name:
+        return pq_name, None, pq_name
     try:
         pk = cert.public_key()
-    except Exception:  # unsupported key type (e.g. ML-DSA on older cryptography)
+    except Exception:  # unsupported key type
         oid = cert.public_key_algorithm_oid.dotted_string
-        name = pq_name_for_oid(oid) or oid
-        return name, None, name
+        return oid, None, oid
     if isinstance(pk, rsa.RSAPublicKey):
         return "RSA", pk.key_size, f"RSA-{pk.key_size}"
     if isinstance(pk, ec.EllipticCurvePublicKey):
@@ -102,6 +105,8 @@ def load_certs(data: bytes) -> list[x509.Certificate]:
 def scan_cert_files(root: str | Path) -> list[dict]:
     """Walk a path and describe every X.509 certificate found."""
     root = Path(root)
+    if not root.exists():
+        raise FileNotFoundError(f"path not found: {root}")
     files = [root] if root.is_file() else sorted(p for p in root.rglob("*") if p.is_file())
     results: list[dict] = []
     for path in files:

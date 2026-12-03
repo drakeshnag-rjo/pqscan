@@ -16,11 +16,10 @@ LEGACY_VERSIONS = (
 )
 
 
-def parse_target(text: str, default_port: int = 443) -> tuple[str, int]:
-    text = text.strip()
+def _split_target(text: str, default_port: int) -> tuple[str, int]:
     if "://" in text:
         parsed = urlparse(text)
-        return parsed.hostname or text, parsed.port or default_port
+        return parsed.hostname or "", default_port if parsed.port is None else parsed.port
     if text.startswith("["):  # [v6]:port
         host, _, rest = text[1:].partition("]")
         return host, int(rest[1:]) if rest.startswith(":") else default_port
@@ -28,6 +27,18 @@ def parse_target(text: str, default_port: int = 443) -> tuple[str, int]:
         host, port = text.split(":")
         return host, int(port)
     return text, default_port
+
+
+def parse_target(text: str, default_port: int = 443) -> tuple[str, int]:
+    """Return (host, port). Raises ValueError for anything we cannot connect to."""
+    host, port = _split_target(text.strip(), default_port)
+    if not host:
+        raise ValueError("missing host name")
+    if not 0 < port < 65536:
+        raise ValueError(f"port {port} out of range")
+    if ":" not in host:
+        host.encode("idna")  # UnicodeError (a ValueError) on empty or over-long labels
+    return host, port
 
 
 def _handshake(host: str, port: int, timeout: float, version: ssl.TLSVersion | None = None):
@@ -43,21 +54,13 @@ def _handshake(host: str, port: int, timeout: float, version: ssl.TLSVersion | N
             return tls.version(), tls.cipher(), tls.getpeercert(binary_form=True)
 
 
-def _accepts(host: str, port: int, timeout: float, version: ssl.TLSVersion) -> bool:
-    try:
-        _handshake(host, port, timeout, version)
-        return True
-    except (OSError, ssl.SSLError, ValueError):
-        return False
-
-
-def scan_host(host: str, port: int = 443, timeout: float = 5.0) -> dict:
-    result: dict = {
-        "target": f"{host}:{port}",
+def _new_result(target: str, host: str, port: int | None, error: str | None = None) -> dict:
+    return {
+        "target": target,
         "host": host,
         "port": port,
         "reachable": False,
-        "error": None,
+        "error": error,
         "negotiated": None,
         "certificate": None,
         "legacy_protocols": [],
@@ -66,16 +69,29 @@ def scan_host(host: str, port: int = 443, timeout: float = 5.0) -> dict:
         "pq_kex_supported": False,
         "pq_kex_groups": [],
     }
+
+
+def scan_host(host: str, port: int = 443, timeout: float = 5.0) -> dict:
+    result = _new_result(f"{host}:{port}", host, port)
+    handshake = None
     try:
-        version, cipher, der = _handshake(host, port, timeout)
-    except (OSError, ssl.SSLError) as exc:
+        handshake = _handshake(host, port, timeout)
+    except (ssl.SSLError, ConnectionResetError, ConnectionAbortedError) as exc:
+        # Something answered but our local OpenSSL could not complete a handshake
+        # (e.g. a TLS 1.0-only or PQ-only server), so keep probing.
+        result["error"] = f"{type(exc).__name__}: {exc}"
+    except OSError as exc:
         result["error"] = f"{type(exc).__name__}: {exc}"
         return result
-    result["reachable"] = True
-    result["negotiated"] = {"version": version, "cipher": cipher[0], "cipher_bits": cipher[2]}
-    if der:
-        result["certificate"] = describe_der(der)
-    result["legacy_protocols"] = [name for name, ver in LEGACY_VERSIONS if _accepts(host, port, timeout, ver)]
+
+    for name, ver in LEGACY_VERSIONS:
+        try:
+            accepted = _handshake(host, port, timeout, ver)
+        except (OSError, ValueError):
+            continue
+        result["legacy_protocols"].append(name)
+        handshake = handshake or accepted
+
     for group in PROBE_GROUPS:
         outcome = probe_group(host, port, group, timeout)
         result["kex"].append(
@@ -87,6 +103,20 @@ def scan_host(host: str, port: int = 443, timeout: float = 5.0) -> dict:
             }
         )
     statuses = {k["status"] for k in result["kex"]}
+    if handshake is None and not statuses & {"supported", "no_tls13"}:
+        return result
+    result["reachable"] = True
+
+    version = None
+    if handshake is not None:
+        version, cipher, der = handshake
+        result["error"] = None
+        result["negotiated"] = {"version": version, "cipher": cipher[0], "cipher_bits": cipher[2]}
+        if der:
+            try:
+                result["certificate"] = describe_der(der)
+            except Exception as exc:  # a certificate we cannot parse must not abort the scan
+                result["error"] = f"certificate not parsed: {type(exc).__name__}: {exc}"
     result["tls13"] = (
         True if version == "TLSv1.3" or "supported" in statuses else False if statuses <= {"no_tls13"} else None
     )
@@ -99,7 +129,18 @@ def scan_host(host: str, port: int = 443, timeout: float = 5.0) -> dict:
     return result
 
 
+def scan_target(text: str, timeout: float = 5.0) -> dict:
+    """Scan one target string; a bad target becomes an error row instead of an exception."""
+    try:
+        host, port = parse_target(text)
+    except ValueError as exc:
+        return _new_result(text, text, None, f"invalid target: {exc}")
+    try:
+        return scan_host(host, port, timeout)
+    except Exception as exc:  # one broken endpoint must not abort the whole run
+        return _new_result(f"{host}:{port}", host, port, f"{type(exc).__name__}: {exc}")
+
+
 def scan_targets(targets: list[str], timeout: float = 5.0, workers: int = 16) -> list[dict]:
-    parsed = [parse_target(t) for t in targets]
     with ThreadPoolExecutor(max_workers=workers) as pool:
-        return list(pool.map(lambda hp: scan_host(hp[0], hp[1], timeout), parsed))
+        return list(pool.map(lambda t: scan_target(t, timeout), targets))

@@ -35,6 +35,18 @@ PROBE_GROUPS = (
     Group(0x0017, "secp256r1", "classical"),
 )
 
+# Alerts that mean "I understood you and will not do this". Anything else is inconclusive.
+REFUSAL_ALERTS = {40, 47, 71}
+
+# ECDSA, EdDSA, RSA-PSS, RSA PKCS#1 and ML-DSA. A server whose certificate type is
+# missing here aborts the handshake, which would look like "group unsupported".
+SIGNATURE_SCHEMES = (
+    0x0403, 0x0503, 0x0603, 0x0807, 0x0808,
+    0x0804, 0x0805, 0x0806, 0x0809, 0x080A, 0x080B,
+    0x0401, 0x0501, 0x0601,
+    0x0904, 0x0905, 0x0906,
+)  # fmt: skip
+
 ALERTS = {
     40: "handshake_failure",
     47: "illegal_parameter",
@@ -73,7 +85,7 @@ def build_client_hello(sni: str | None, group_codes: list[int]) -> bytes:
         exts += _ext(0, struct.pack("!H", len(entry)) + entry)
     groups = b"".join(struct.pack("!H", g) for g in group_codes)
     exts += _ext(10, struct.pack("!H", len(groups)) + groups)
-    sigs = b"".join(struct.pack("!H", s) for s in (0x0403, 0x0804, 0x0401, 0x0503, 0x0805, 0x0807, 0x0806, 0x0501))
+    sigs = b"".join(struct.pack("!H", s) for s in SIGNATURE_SCHEMES)
     exts += _ext(13, struct.pack("!H", len(sigs)) + sigs)
     exts += _ext(43, b"\x02\x03\x04")  # supported_versions: TLS 1.3 only
     exts += _ext(51, b"\x00\x00")  # key_share: empty list -> forces HelloRetryRequest
@@ -102,7 +114,9 @@ def parse_server_response(record: bytes, requested: int) -> ProbeOutcome:
         name = ALERTS.get(desc, str(desc))
         if desc == 70:
             return ProbeOutcome("no_tls13", f"alert {name}")
-        return ProbeOutcome("unsupported", f"alert {name}")
+        if desc in REFUSAL_ALERTS:
+            return ProbeOutcome("unsupported", f"alert {name}")
+        return ProbeOutcome("error", f"alert {name}")
     if ctype != 0x16 or len(payload) < 4 or payload[0] != 2:
         return ProbeOutcome("error", f"unexpected record type {ctype:#x}")
     body = payload[4:]
@@ -154,5 +168,5 @@ def probe_group(host: str, port: int, group: Group, timeout: float = 5.0) -> Pro
             length = struct.unpack("!H", header[3:5])[0]
             payload = _recv_exact(sock, length)
             return parse_server_response(header + payload, group.code)
-    except OSError as exc:
+    except (OSError, UnicodeError) as exc:
         return ProbeOutcome("error", f"{type(exc).__name__}: {exc}")
