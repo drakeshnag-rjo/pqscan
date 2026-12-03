@@ -84,6 +84,9 @@ def scan_host(host: str, port: int = 443, timeout: float = 5.0) -> dict:
         result["error"] = f"{type(exc).__name__}: {exc}"
         return result
 
+    # The default handshake offers TLS 1.3, so a lower version here is the server's choice.
+    declined_tls13 = ssl.HAS_TLSv1_3 and handshake is not None and handshake[0] != "TLSv1.3"
+
     for name, ver in LEGACY_VERSIONS:
         try:
             accepted = _handshake(host, port, timeout, ver)
@@ -117,9 +120,10 @@ def scan_host(host: str, port: int = 443, timeout: float = 5.0) -> dict:
                 result["certificate"] = describe_der(der)
             except Exception as exc:  # a certificate we cannot parse must not abort the scan
                 result["error"] = f"certificate not parsed: {type(exc).__name__}: {exc}"
-    result["tls13"] = (
-        True if version == "TLSv1.3" or "supported" in statuses else False if statuses <= {"no_tls13"} else None
-    )
+    if version == "TLSv1.3" or "supported" in statuses:
+        result["tls13"] = True
+    elif declined_tls13 or statuses <= {"no_tls13"}:
+        result["tls13"] = False
     result["pq_kex_groups"] = [
         k["group"] for k in result["kex"] if k["status"] == "supported" and k["kind"] != "classical"
     ]

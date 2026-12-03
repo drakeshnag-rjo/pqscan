@@ -14,7 +14,7 @@ from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec, rsa
 from cryptography.x509.oid import NameOID
 
-from pqscan import probe
+from pqscan import probe, tls_scan
 from pqscan.cbom import build_cbom
 from pqscan.certs import describe_cert, scan_cert_files
 from pqscan.cli import main
@@ -279,6 +279,24 @@ def test_tls10_only_server_is_scanned_and_fails_gate(tmp_path):
         assert r["reachable"] and "TLSv1.0" in r["legacy_protocols"] and r["tls13"] is False
         assert {"TLS-LEGACY", "TLS13-MISSING"} <= {f["id"] for f in tls_findings(r)}
         assert main(["tls", f"127.0.0.1:{port}", "--fail-under", "70", "--timeout", "3"]) == 2
+    finally:
+        srv.close()
+
+
+def only_tls12(ctx):
+    ctx.minimum_version = ctx.maximum_version = ssl.TLSVersion.TLSv1_2
+
+
+def test_tls12_server_refusing_probes_with_handshake_failure_lacks_tls13(tmp_path, monkeypatch):
+    # Some TLS 1.2 servers answer a TLS 1.3-only ClientHello with handshake_failure, not protocol_version.
+    refusal = probe.ProbeOutcome("unsupported", "alert handshake_failure")
+    monkeypatch.setattr(tls_scan, "probe_group", lambda *args: refusal)
+    key = rsa.generate_private_key(65537, 2048)
+    port, srv = serve_tls(tmp_path, key, make_cert(key, cn="localhost"), only_tls12)
+    try:
+        r = scan_host("127.0.0.1", port, timeout=3)
+        assert r["negotiated"]["version"] == "TLSv1.2" and r["tls13"] is False
+        assert "TLS13-MISSING" in {f["id"] for f in tls_findings(r)}
     finally:
         srv.close()
 
