@@ -41,6 +41,45 @@ TEXT_EXT = {
     "",
 }
 
+# Snippets are echoed straight to the terminal, so they are made safe first: control
+# characters and ANSI escapes can spoof terminal output, and the files `code` scans
+# routinely contain live secrets.
+_ANSI = re.compile(r"\[[0-9;?]*[ -/]*[@-~]|[@-Z\\-_]")
+_CONTROL = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]")
+_MASK = "[redacted]"
+
+# Likely secrets: name/value assignments, well-known token formats, auth headers and
+# long base64/hex blobs (pasted key material).
+_ASSIGN_SECRET = re.compile(
+    r"(?i)\b([a-z0-9_.-]*(?:password|passwd|pwd|secret|token|api[_-]?key|apikey|access[_-]?key|"
+    r"private[_-]?key|session|credential|auth)[a-z0-9_.-]*)\b(\s*[:=]\s*)([\"']?)(\S[^\s\"']*)"
+)
+_KNOWN_TOKEN = re.compile(
+    r"\b(?:AKIA[0-9A-Z]{16}|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|"
+    r"xox[baprs]-[A-Za-z0-9-]{10,}|AIza[0-9A-Za-z_-]{35}|eyJ[A-Za-z0-9_-]{20,}\.[A-Za-z0-9_-]{10,})\b"
+)
+_AUTH_HEADER = re.compile(r"(?i)\b(authorization\s*[:=]\s*(?:bearer|basic)\s+)(\S+)")
+_BLOB = re.compile(
+    r"(?<![A-Za-z0-9+/])[A-Za-z0-9+/]{40,}={0,2}(?![A-Za-z0-9+/])"
+    r"|(?<![0-9a-fA-F])[0-9a-fA-F]{32,}(?![0-9a-fA-F])"
+)
+
+
+def mask_secrets(text: str) -> str:
+    """Replace likely secrets in a line with a fixed mask."""
+    text = _KNOWN_TOKEN.sub(_MASK, text)
+    text = _AUTH_HEADER.sub(lambda m: m.group(1) + _MASK, text)
+    text = _ASSIGN_SECRET.sub(lambda m: m.group(1) + m.group(2) + m.group(3) + _MASK, text)
+    return _BLOB.sub(_MASK, text)
+
+
+def sanitize_snippet(text: str, limit: int = 160) -> str:
+    """Make one source line safe to print: no escapes, no secrets, bounded length."""
+    text = _ANSI.sub("", text)
+    text = _CONTROL.sub(lambda m: f"<{ord(m.group(0)):02x}>", text)
+    return mask_secrets(text).strip()[:limit]
+
+
 # (id, severity, regex, description, recommendation)
 RULES = [
     (
@@ -132,7 +171,8 @@ def scan_code(root: str | Path, max_findings: int = 2000) -> list[dict]:
                             "file": str(path),
                             "line": n,
                             "title": desc,
-                            "snippet": line.strip()[:160],
+                            "snippet": sanitize_snippet(line),
+                            "redacted": mask_secrets(line.strip()) != line.strip(),
                             "recommendation": fix,
                         }
                     )

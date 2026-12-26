@@ -48,12 +48,14 @@ Not run: the Go integration tests, scans of real internet hosts, CycloneDX schem
 ## Design points (judgement calls)
 - An expired certificate alone still scores 60 (C). Consider capping the grade on any critical finding.
 - Pure ML-KEM-512 and ML-KEM-1024 groups are not probed.
-- `Makefile` uses `.venv/bin`, so it does not work on Windows.
-- `.ruff_cache/` is missing from `.gitignore`.
+
+Fixed since review:
+- `Makefile` now works on Windows (`scripts\demo.py` replaces the bash/`pkill` demo target).
+- `.ruff_cache/` is in `.gitignore`.
 
 ## Security notes
 - Certificate verification is disabled on purpose (inspection only). Reports do not say whether a certificate is trusted or matches the hostname; that is worth adding.
-- `code` prints matched source lines unfiltered, so a hostile repository could inject terminal escape sequences, and reports may copy secrets found on matching lines.
+- ~~`code` prints matched source lines unfiltered~~ Fixed: snippets are sanitized (terminal escapes and control characters stripped) and likely secrets are replaced with `[redacted]`; findings carry a `redacted` flag and the table shows `[redacted]`. Masking is a heuristic, so treat `code` reports as unsafe to share verbatim.
 
 ## Suggested order
 1. Bugs 1, 2, 7, 8, 9, 10: make failures visible.

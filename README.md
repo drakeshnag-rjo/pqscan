@@ -19,6 +19,8 @@ pqscan certs /etc/ssl/internal --format cbom -o certs.cbom.json
 pqscan code ./my-repo
 ```
 
+`pqscan code` sanitizes what it prints: terminal escape sequences are stripped and anything that looks like a key, token or password is replaced with `[redacted]` (JSON findings carry a `redacted: true` flag).
+
 ### Exit codes
 
 | Code | Meaning |

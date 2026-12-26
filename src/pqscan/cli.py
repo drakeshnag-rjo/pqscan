@@ -220,7 +220,9 @@ def _run(ap: argparse.ArgumentParser, args: argparse.Namespace) -> int:
         _emit(json.dumps(findings, indent=2), args.out)
     else:
         lines = [
-            f"{f['severity'].upper():<8}{f['id']:<18}{f['file']}:{f['line']}  {f['snippet'][:70]}" for f in findings
+            f"{f['severity'].upper():<8}{f['id']:<18}{f['file']}:{f['line']}  {f['snippet'][:70]}"
+            + (" [redacted]" if f.get("redacted") else "")
+            for f in findings
         ]
         lines.append(f"\n{len(findings)} potential finding(s) (heuristic; review manually). Worst: {worst(findings)}")
         _emit("\n".join(lines), args.out)

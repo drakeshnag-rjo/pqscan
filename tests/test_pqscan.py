@@ -18,7 +18,7 @@ from pqscan import probe, tls_scan
 from pqscan.cbom import build_cbom
 from pqscan.certs import describe_cert, scan_cert_files
 from pqscan.cli import main
-from pqscan.code_scan import scan_code
+from pqscan.code_scan import mask_secrets, sanitize_snippet, scan_code
 from pqscan.score import is_inconclusive, score, tls_findings
 from pqscan.tls_scan import parse_target, scan_host
 
@@ -370,6 +370,30 @@ def test_cbom_signature_level_follows_signature(tmp_path):
     comps = {c["name"]: c["cryptoProperties"]["algorithmProperties"] for c in build_cbom([], [cert])["components"][:2]}
     assert "nistQuantumSecurityLevel" not in comps["ML-DSA-65"]
     assert comps["ECDSA-secp256r1"]["nistQuantumSecurityLevel"] == 0
+
+
+def test_mask_secrets_masks_likely_secrets():
+    assert "hunter2" not in mask_secrets("password: hunter2")
+    assert "[redacted]" in mask_secrets("API_KEY = " + "A" * 44)
+    assert "[redacted]" in mask_secrets("Authorization: Bearer " + "T" * 50)
+    assert "[redacted]" in mask_secrets("token ghp_" + "T" * 36)
+    assert mask_secrets("rsa.generate_private_key(key_size=2048)") == "rsa.generate_private_key(key_size=2048)"
+
+
+def test_sanitize_snippet_strips_terminal_escapes():
+    assert sanitize_snippet("before [31mafter") == "before after"
+    assert sanitize_snippet("ab") == "a<07>b"
+
+
+def test_code_scan_snippets_are_safe(tmp_path):
+    (tmp_path / "app.py").write_text(
+        'AWS_ACCESS_KEY_ID = "AKIAABCDEFGHIJKLMNOP"  # rsa.generate_private_key(key_size=2048)\n',
+        encoding="utf-8",
+    )
+    findings = scan_code(tmp_path)
+    assert findings
+    assert "AKIAABCDEFGHIJKLMNOP" not in findings[0]["snippet"]
+    assert findings[0]["redacted"] is True
 
 
 def test_code_scan_under_skipped_parent_name(tmp_path):
